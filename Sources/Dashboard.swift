@@ -284,7 +284,8 @@ struct LeavePane: View {
                         Button("现在测试暂停") { m.pauseEverything(test: true) }.controlSize(.small)
                     }
                     Toggle("其他还在出声的 App：发送空格键暂停", isOn: $m.pauseByKey).padding(.leading, 18)
-                    Toggle("暂停后仍有声音：自动静音", isOn: $m.muteIfStillPlaying).padding(.leading, 18)
+                    Toggle("暂停后仍有声音：只把那个程序静音（如抖音直播）", isOn: $m.muteAppsStillPlaying).padding(.leading, 18)
+                    Toggle("还是不行：整台 Mac 静音", isOn: $m.muteIfStillPlaying).padding(.leading, 18)
                     ForEach(m.browserPauseResult, id: \.self) { r in
                         Text(r).font(.caption).foregroundStyle(r.contains("需要") ? .orange : .secondary)
                     }
@@ -304,7 +305,8 @@ struct LeavePane: View {
 
             Card(title: "回来", icon: "figure.walk.arrival") {
                 Toggle("自动点亮屏幕", isOn: $m.wakeOnReturn)
-                Toggle("恢复声音（仅限离开时由本程序静音的情况）", isOn: $m.unmuteOnReturn).disabled(!m.muteOnLeave)
+                Toggle("恢复声音（仅限离开时由本程序静音的情况）", isOn: $m.unmuteOnReturn)
+                Toggle("等解锁屏幕后才恢复声音（戴着耳机坐下时不会突然出声）", isOn: $m.restoreOnUnlock)
                 if let t = m.lastReturn { Text("上次回来：\(t.formatted(date: .omitted, time: .standard))").font(.caption).foregroundStyle(.secondary) }
             }
 

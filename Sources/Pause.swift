@@ -9,7 +9,7 @@ import CoreAudio
 //  5. Still sound after that → mute the Mac (optional)
 
 enum Pauser {
-    struct AudioProc { let pid: pid_t; let bundle: String }
+    struct AudioProc { let pid: pid_t; let bundle: String; var obj: AudioObjectID = 0 }
 
     /// Processes currently sending audio to an output device (macOS 14+).
     static func audioOutputProcesses() -> [AudioProc] {
@@ -30,7 +30,7 @@ enum Pauser {
             var cf: Unmanaged<CFString>?, cs = UInt32(MemoryLayout<CFString?>.size)
             a.mSelector = kAudioProcessPropertyBundleID
             AudioObjectGetPropertyData(id, &a, 0, nil, &cs, &cf)
-            out.append(AudioProc(pid: pid, bundle: (cf?.takeRetainedValue() as String?) ?? ""))
+            out.append(AudioProc(pid: pid, bundle: (cf?.takeRetainedValue() as String?) ?? "", obj: id))
         }
         return out
     }
@@ -74,6 +74,16 @@ enum Pauser {
     static var keyFallback: Bool { AppModel.shared.pauseByKey }
 
     /// Pause everything. `done` gets a human-readable report and whether sound is still playing.
+    /// Audio objects of apps still making sound (excluding calls/chat etc.), with their names.
+    static func stillSounding() -> (objs: [AudioObjectID], names: [String]) {
+        var objs: [AudioObjectID] = [], names = Set<String>()
+        for p in audioOutputProcesses() {
+            guard let app = owningApp(p), !neverKey.contains(app.bundleIdentifier ?? "") else { continue }
+            objs.append(p.obj); names.insert(app.localizedName ?? app.bundleIdentifier ?? "?")
+        }
+        return (objs, Array(names))
+    }
+
     static func pauseAll(done: @escaping (_ report: [String], _ stillSound: Bool) -> Void) {
         var report: [String] = []
         // 1. Now Playing

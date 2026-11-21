@@ -24,6 +24,8 @@
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>离开电脑时暂停浏览器里正在播放的视频和直播。</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>离开时单独静音暂停不了的程序（如直播），不录制任何声音。</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>PhoneNotify — iPhone notifications on your Mac via ESP32-S3</string>
 </dict>

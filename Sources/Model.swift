@@ -69,6 +69,9 @@ final class AppModel: ObservableObject {
     @Published var browserPauseResult: [String] = []
     @Published var pauseByKey = B("pauseByKey", true)                 { didSet { ud.set(pauseByKey, forKey: "pauseByKey") } }
     @Published var muteIfStillPlaying = B("muteIfStillPlaying", true) { didSet { ud.set(muteIfStillPlaying, forKey: "muteIfStillPlaying") } }
+    @Published var muteAppsStillPlaying = B("muteAppsStillPlaying", true) { didSet { ud.set(muteAppsStillPlaying, forKey: "muteAppsStillPlaying") } }
+    @Published var restoreOnUnlock = B("restoreOnUnlock", true)       { didSet { ud.set(restoreOnUnlock, forKey: "restoreOnUnlock") } }
+    private var pendingRestore = false
 
     /// Pause every player (Now Playing, scriptable apps, browser tabs, anything still making sound).
     func pauseEverything(test: Bool = false, then: (() -> Void)? = nil) {
@@ -76,10 +79,16 @@ final class AppModel: ObservableObject {
         Pauser.pauseAll { [weak self] report, still in
             guard let self else { return }
             self.browserPauseResult = report.isEmpty ? ["没有发现正在播放的内容"] : report
-            if still && self.muteIfStillPlaying && !test && !SystemControl.isMuted {
-                SystemControl.setMuted(true); self.mutedByUs = true
-                self.browserPauseResult.append("已静音兜底")
-                log("pauseAll: still sound -> muted")
+            if still && !test {
+                let s = Pauser.stillSounding()
+                if self.muteAppsStillPlaying && AppMuter.mute(s.objs) {
+                    self.browserPauseResult.append("已单独静音：\(s.names.joined(separator: "、"))")
+                    log("pauseAll: still sound -> app-muted \(s.names)")
+                } else if self.muteIfStillPlaying && !SystemControl.isMuted {
+                    SystemControl.setMuted(true); self.mutedByUs = true
+                    self.browserPauseResult.append("已静音兜底")
+                    log("pauseAll: still sound -> muted")
+                }
             }
             then?()
         }
@@ -170,6 +179,14 @@ final class AppModel: ObservableObject {
         radar.onError = { [weak self] e in if self?.radarStatus != e { log("radar error: \(e)") }; self?.radarStatus = e }
         radar.config = radarConfig
         radar.start()
+        AppMuter.requestPermission()
+        SystemControl.requestBrowserAutomation()
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { n in
+            if let id = (n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier,
+               SystemControl.chromiumBrowsers.contains(id) || id == "com.apple.Safari" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { SystemControl.requestBrowserAutomation() }
+            }
+        }
         claude.onEvent = { [weak self] st, j in self?.claudeEvent(st, j) }
         claude.start()
     }
@@ -440,6 +457,7 @@ final class AppModel: ObservableObject {
     var radarActive: Bool { radarEnabled && radarFresh }
 
     func evaluateAway() {
+        restoreSoundIfUnlocked()
         guard anyLeaveAction else { if leaveStatus != "" || leftHandled { resetLeave() }; return }
         let now = Date()
         // iPhone signal
@@ -514,12 +532,24 @@ final class AppModel: ObservableObject {
 
     func performReturn() {
         log("return (wake=\(wakeOnReturn))")
-        if mutedByUs && unmuteOnReturn { SystemControl.setMuted(false) }
-        mutedByUs = false
         lastReturn = Date()
         resetLeave()
-        SystemControl.pauseBrowsers(js: SystemControl.releaseJS) { _ in }
         if wakeOnReturn { SystemControl.wakeDisplay() }
+        pendingRestore = true
+        restoreSoundIfUnlocked()
+    }
+
+    /// Give the sound back only once you are really using the Mac again (screen awake and unlocked),
+    /// so headphones stay quiet while you sit down before unlocking.
+    func restoreSoundIfUnlocked() {
+        guard pendingRestore else { return }
+        if restoreOnUnlock && (SystemControl.isScreenLocked || SystemControl.isDisplayAsleep) { return }
+        pendingRestore = false
+        log("restore sound (appMuted=\(AppMuter.isActive) mutedByUs=\(mutedByUs))")
+        AppMuter.unmuteAll()
+        if mutedByUs && unmuteOnReturn { SystemControl.setMuted(false) }
+        mutedByUs = false
+        SystemControl.pauseBrowsers(js: SystemControl.releaseJS) { _ in }
     }
 
     // sensor-side settings (written to the radar through the gateway)

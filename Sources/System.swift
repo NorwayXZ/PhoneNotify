@@ -110,6 +110,26 @@ enum SystemControl {
         }
     }
 
+    static var isScreenLocked: Bool {
+        (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+    }
+    static var isDisplayAsleep: Bool { CGDisplayIsAsleep(CGMainDisplayID()) != 0 }
+
+    /// Ask for permission to script each running browser now, while the user can answer the prompt.
+    static func requestBrowserAutomation() {
+        let ids = NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier).filter { chromiumBrowsers.contains($0) || $0 == "com.apple.Safari" }
+        DispatchQueue.global(qos: .utility).async {
+            for id in ids {
+                var addr = AEAddressDesc()
+                let st: OSStatus = id.withCString { p in OSStatus(AECreateDesc(typeApplicationBundleID, p, id.utf8.count, &addr)) }
+                guard st == noErr else { continue }
+                let r = AEDeterminePermissionToAutomateTarget(&addr, typeWildCard, typeWildCard, true)
+                AEDisposeDesc(&addr)
+                log("automation permission \(id): \(r == noErr ? "allowed" : "status \(r)")")
+            }
+        }
+    }
+
     static var isMuted: Bool {
         var err: NSDictionary?
         return NSAppleScript(source: "output muted of (get volume settings)")?.executeAndReturnError(&err).booleanValue ?? false
