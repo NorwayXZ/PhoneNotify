@@ -56,6 +56,10 @@ static volatile uint16_t connHandle = BLE_HS_CONN_HANDLE_NONE;
 static volatile bool ancsReady = false;
 static uint32_t setupAt = 0; static int setupTries = 0;
 static uint32_t retrySecAt = 0;
+// Identity: a random static BLE address kept in NVS. When the iPhone and the board disagree about the
+// pairing keys (one side forgot them), we switch to a brand-new address so the iPhone pairs from scratch.
+static int authFails = 0;
+static bool rotateIdentity = false;
 
 static std::vector<NsEvent> fetchQ;
 static uint8_t catOf[256]; static uint32_t uidOf[256];
@@ -114,8 +118,11 @@ class ServerCB : public NimBLEServerCallbacks {
     pushOut(String("{\"t\":\"s\",\"s\":\"disconnected\",\"reason\":") + reason + "}");
   }
   void onAuthenticationComplete(NimBLEConnInfo& ci) override {
-    if (ci.isEncrypted()) { retrySecAt = 0; pushOut("{\"t\":\"s\",\"s\":\"encrypted\"}"); needSetup = true; setupTries = 0; setupAt = millis() + 300; }
-    else { pushOut("{\"t\":\"s\",\"s\":\"auth_failed\"}"); retrySecAt = millis() + 20000; }
+    if (ci.isEncrypted()) { authFails = 0; retrySecAt = 0; pushOut("{\"t\":\"s\",\"s\":\"encrypted\"}"); needSetup = true; setupTries = 0; setupAt = millis() + 300; }
+    else {
+      pushOut("{\"t\":\"s\",\"s\":\"auth_failed\"}"); retrySecAt = millis() + 20000;
+      if (++authFails >= 4) rotateIdentity = true;          // keys are out of sync: start over as a new device
+    }
   }
 };
 
@@ -353,11 +360,15 @@ static void handleLine(String line) {
   if (line.startsWith("MUTE ")) { muteList = line.substring(5); prefs.putString("mute", muteList); return; }
   if (line == "TGTEST") { queueForward("✅ PhoneNotify 测试：ESP32 已能通过 Telegram 转发通知"); return; }
   if (line == "PING") {
-    status(ancsReady ? "ancs_ready" : (connHandle != BLE_HS_CONN_HANDLE_NONE ? "connected" : "advertising"));
+    status(ancsReady ? "ancs_ready" : (connHandle != BLE_HS_CONN_HANDLE_NONE ? "connected"
+           : (NimBLEDevice::getAdvertising()->isAdvertising() ? "advertising" : "not_advertising")));
+    Serial.printf("{\"t\":\"s\",\"s\":\"bonds_%d\"}\n", NimBLEDevice::getNumBonds());
     Serial.printf("{\"t\":\"cfg\",\"wifi\":\"%s\",\"tg\":%s}\n", jesc(wifiSsid.c_str()).c_str(), tgToken.length() ? "true" : "false");
     return;
   }
   if (line == "UNPAIR") { NimBLEDevice::deleteAllBonds(); status("bonds_cleared"); return; }
+  if (line == "NEWID") { rotateIdentity = true; return; }
+  if (line == "REBOOT") { status("rebooting"); Serial.flush(); delay(100); ESP.restart(); }
 }
 static void handleSerial() {
   static String line;
@@ -385,6 +396,12 @@ void setup() {
   xTaskCreatePinnedToCore(fwdTask, "fwd", 12288, nullptr, 1, nullptr, 0);
 
   NimBLEDevice::init("MacNotify");
+  {
+    uint8_t a[6];
+    if (prefs.getBytes("addr", a, 6) != 6) { esp_fill_random(a, 6); a[5] |= 0xC0; prefs.putBytes("addr", a, 6); }
+    if (NimBLEDevice::setOwnAddr(a) && NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_RANDOM))
+      Serial.printf("{\"t\":\"s\",\"s\":\"id_%02X%02X\"}\n", a[5], a[4]);
+  }
   NimBLEDevice::setPower(9);
   NimBLEDevice::setSecurityAuth(true, false, true);
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
@@ -414,6 +431,12 @@ void setup() {
 
 void loop() {
   handleSerial();
+  if (rotateIdentity) {
+    status("new_identity");
+    NimBLEDevice::deleteAllBonds();
+    uint8_t a[6]; esp_fill_random(a, 6); a[5] |= 0xC0; prefs.putBytes("addr", a, 6);
+    delay(300); ESP.restart();
+  }
   pollButton();
   if (retrySecAt && millis() >= retrySecAt) {
     retrySecAt = 0;
@@ -442,6 +465,18 @@ void loop() {
     lastRssi = millis();
     int r = cli->getRssi();
     if (r < 0) Serial.printf("{\"t\":\"r\",\"v\":%d}\n", r);
+  }
+  // Advertising watchdog: after a burst of failed connects NimBLE can end up idle (not connected and not
+  // advertising), and then the iPhone has nothing to reconnect to. Keep advertising whenever we're alone.
+  static uint32_t lastAdvChk = 0;
+  if (millis() - lastAdvChk > 3000) {
+    lastAdvChk = millis();
+    if (connHandle != BLE_HS_CONN_HANDLE_NONE && server->getConnectedCount() == 0) {
+      connHandle = BLE_HS_CONN_HANDLE_NONE; ancsReady = false; cp = nullptr; amsRc = nullptr; cli = nullptr; needSetup = false;
+      status("stale_conn_cleared");
+    }
+    NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+    if (connHandle == BLE_HS_CONN_HANDLE_NONE && !adv->isAdvertising()) { adv->start(); status("adv_restarted"); }
   }
   static uint32_t lastWifiChk = 0;
   if (millis() - lastWifiChk > 2000) { lastWifiChk = millis(); reportWifi(); }
