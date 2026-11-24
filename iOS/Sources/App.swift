@@ -33,15 +33,27 @@ final class Link: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
         guard c.state == .poweredOn else { log("蓝牙不可用 \(c.state.rawValue)"); return }
         if let p = mac, p.state == .connected { p.discoverServices([MAC_SERVICE]); return }
         if let id = UserDefaults.standard.string(forKey: "esp"), let u = UUID(uuidString: id),
-           let p = c.retrievePeripherals(withIdentifiers: [u]).first { attachESP(p); return }
-        log("扫描 ESP32（MacNotify）…")
-        c.scanForPeripherals(withServices: nil, options: nil)
+           let p = c.retrievePeripherals(withIdentifiers: [u]).first { attachESP(p) }
+        rescan()
+    }
+
+    /// Also look for the board by its service/name: if it got a new BLE identity (fresh pairing),
+    /// the saved peripheral never comes back, so switch to whatever "MacNotify" is advertising now.
+    func rescan() {
+        guard cm.state == .poweredOn, mac?.state != .connected else { return }
+        let fg = UIApplication.shared.applicationState == .active
+        cm.scanForPeripherals(withServices: fg ? nil : [MAC_SERVICE], options: nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in self?.cm.stopScan() }
     }
 
     func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi: NSNumber) {
         let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? p.name ?? ""
-        guard name == "MacNotify" else { return }
-        c.stopScan(); attachESP(p)
+        let svcs = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
+        guard name == "MacNotify" || svcs.contains(MAC_SERVICE) else { return }
+        c.stopScan()
+        if let old = mac, old.identifier == p.identifier { if old.state != .connected { c.connect(old, options: nil) }; return }
+        if let old = mac { log("ESP32 换了新身份，改连新的"); c.cancelPeripheralConnection(old) }
+        attachESP(p)
     }
     func attachESP(_ p: CBPeripheral) {
         mac = p; p.delegate = self
@@ -53,10 +65,11 @@ final class Link: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
         log("✅ 已连接 ESP32，等待配对…（之后保持此 App 在后台即可）"); p.discoverServices(nil)
     }
     func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
-        log("连接失败 \(error?.localizedDescription ?? "")"); c.connect(p, options: nil)
+        log("连接失败 \(error?.localizedDescription ?? "")"); guard p == mac else { return }; c.connect(p, options: nil); rescan()
     }
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
-        log("断开 \(error?.localizedDescription ?? "")，自动重连…"); c.connect(p, options: nil)
+        guard p == mac else { return }
+        log("断开 \(error?.localizedDescription ?? "")，自动重连…"); c.connect(p, options: nil); rescan()
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
@@ -80,6 +93,7 @@ final class Link: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
 @main
 struct CompanionApp: App {
     @StateObject var link = Link()
+    @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
             NavigationStack {
@@ -88,6 +102,7 @@ struct CompanionApp: App {
                     Section("日志") { ForEach(link.lines, id: \.self) { Text($0).font(.caption.monospaced()) } }
                 }.navigationTitle("Mac 通知")
             }
+            .onChange(of: phase) { _, p in if p == .active { link.rescan() } }
         }
     }
 }

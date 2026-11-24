@@ -305,7 +305,7 @@ final class AppModel: ObservableObject {
             if !str("wifi").isEmpty { wifiSSID = str("wifi") }
         case "s":
             let s = str("s")
-            log("esp: \(s)")
+            log("esp: \(s)" + ((j["reason"] as? NSNumber).map { " reason=0x" + String($0.intValue, radix: 16) } ?? ""))
             switch s {
             case "ancs_ready":
                 let fresh = !phoneLinked

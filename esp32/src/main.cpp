@@ -357,6 +357,7 @@ static void handleLine(String line) {
     if (t > 0) { tgToken = line.substring(3, t); tgChat = line.substring(t + 1); prefs.putString("tgt", tgToken); prefs.putString("tgc", tgChat); }
     status("tg_saved"); return;
   }
+  if (line == "DROP") { if (connHandle != BLE_HS_CONN_HANDLE_NONE) server->disconnect(connHandle); return; }
   if (line.startsWith("MUTE ")) { muteList = line.substring(5); prefs.putString("mute", muteList); return; }
   if (line == "TGTEST") { queueForward("✅ PhoneNotify 测试：ESP32 已能通过 Telegram 转发通知"); return; }
   if (line == "PING") {
@@ -402,7 +403,7 @@ void setup() {
     if (NimBLEDevice::setOwnAddr(a) && NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_RANDOM))
       Serial.printf("{\"t\":\"s\",\"s\":\"id_%02X%02X\"}\n", a[5], a[4]);
   }
-  NimBLEDevice::setPower(9);
+  NimBLEDevice::setPower(18);
   NimBLEDevice::setSecurityAuth(true, false, true);
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
   server = NimBLEDevice::createServer();
@@ -420,7 +421,7 @@ void setup() {
   uint8_t sol[18] = {17, 0x15};
   memcpy(sol + 2, ANCS_SVC.getValue(), 16);
   ad.addData(sol, sizeof(sol));
-  NimBLEAdvertisementData sr; sr.setName("MacNotify");
+  NimBLEAdvertisementData sr; sr.setName("MacNotify"); sr.addServiceUUID(svc->getUUID());   // lets the iPhone app find a re-identified board in the background
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
   adv->setAdvertisementData(ad);
   adv->setScanResponseData(sr);
