@@ -42,6 +42,7 @@ final class Link: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
     func rescan() {
         guard cm.state == .poweredOn, mac?.state != .connected else { return }
         let fg = UIApplication.shared.applicationState == .active
+        log("扫描 ESP32（\(fg ? "前台" : "后台")）…")
         cm.scanForPeripherals(withServices: fg ? nil : [MAC_SERVICE], options: nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in self?.cm.stopScan() }
     }
@@ -50,6 +51,7 @@ final class Link: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
         let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? p.name ?? ""
         let svcs = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
         guard name == "MacNotify" || svcs.contains(MAC_SERVICE) else { return }
+        log("发现 ESP32 \(p.identifier.uuidString.prefix(8)) 信号 \(rssi)（已存 \(mac?.identifier.uuidString.prefix(8) ?? "无")，状态 \(mac?.state.rawValue ?? -1)）")
         c.stopScan()
         if let old = mac, old.identifier == p.identifier { if old.state != .connected { c.connect(old, options: nil) }; return }
         if let old = mac { log("ESP32 换了新身份，改连新的"); c.cancelPeripheralConnection(old) }
@@ -102,7 +104,7 @@ struct CompanionApp: App {
                     Section("日志") { ForEach(link.lines, id: \.self) { Text($0).font(.caption.monospaced()) } }
                 }.navigationTitle("Mac 通知")
             }
-            .onChange(of: phase) { _, p in if p == .active { link.rescan() } }
+            .onChange(of: phase) { p in if p == .active { link.rescan() } }
         }
     }
 }

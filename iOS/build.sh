@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Build & install the pairing companion on a USB-connected iPhone.
 #   DEVELOPMENT_TEAM=XXXXXXXXXX BUNDLE_PREFIX=com.yourname ./build.sh
-set -e
+set -e -o pipefail
 cd "$(dirname "$0")"
 : ${DEVELOPMENT_TEAM:?set DEVELOPMENT_TEAM (Xcode → Settings → Accounts → your team ID)}
 : ${BUNDLE_PREFIX:=com.$(whoami)}
