@@ -276,26 +276,8 @@ struct LeavePane: View {
                     if let c = m.awayCountdown { Text("\(c) 秒后执行").foregroundStyle(.orange).font(.headline.monospacedDigit()) }
                 }
                 if m.detectBy == 0 && m.leaveSeconds < 6 { Text("雷达最快约 6 秒能确认你离开。").font(.caption).foregroundStyle(.secondary) }
-                Toggle("暂停正在播放的视频、直播、音乐", isOn: $m.pauseMediaOnLeave)
-                if m.pauseMediaOnLeave {
-                    HStack {
-                        Text("包括浏览器所有标签页、抖音、音乐和视频播放器等").font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Button("现在测试暂停") { m.pauseEverything(test: true) }.controlSize(.small)
-                    }
-                    Toggle("其他还在出声的 App：发送空格键暂停", isOn: $m.pauseByKey).padding(.leading, 18)
-                    Toggle("暂停后仍有声音：只把那个程序静音（如抖音直播）", isOn: $m.muteAppsStillPlaying).padding(.leading, 18)
-                    Toggle("还是不行：整台 Mac 静音", isOn: $m.muteIfStillPlaying).padding(.leading, 18)
-                    ForEach(m.browserPauseResult, id: \.self) { r in
-                        Text(r).font(.caption).foregroundStyle(r.contains("需要") ? .orange : .secondary)
-                    }
-                    if m.browserPauseResult.contains(where: { $0.contains("允许 Apple 事件") }) {
-                        Text("在该浏览器菜单栏选：查看 → 开发者 → 允许 Apple 事件中的 JavaScript（Safari：开发 → 允许来自 Apple 事件的 JavaScript）").font(.caption).foregroundStyle(.orange)
-                    }
-                }
                 Toggle("息屏（关闭显示器）", isOn: $m.sleepDisplayOnLeave)
                 Toggle("锁定屏幕", isOn: $m.autoLock)
-                Toggle("Mac 静音", isOn: $m.muteOnLeave)
                 HStack {
                     Button { m.performLeave(test: true) } label: { Label("立即试一次", systemImage: "play.fill") }
                     Spacer()
@@ -305,8 +287,6 @@ struct LeavePane: View {
 
             Card(title: "回来", icon: "figure.walk.arrival") {
                 Toggle("自动点亮屏幕", isOn: $m.wakeOnReturn)
-                Toggle("恢复声音（仅限离开时由本程序静音的情况）", isOn: $m.unmuteOnReturn)
-                Toggle("等解锁屏幕后才恢复声音（戴着耳机坐下时不会突然出声）", isOn: $m.restoreOnUnlock)
                 if let t = m.lastReturn { Text("上次回来：\(t.formatted(date: .omitted, time: .standard))").font(.caption).foregroundStyle(.secondary) }
             }
 

@@ -66,40 +66,9 @@ final class AppModel: ObservableObject {
     @Published var phoneAwayFor: Int?         // seconds the phone has looked "away"
     @Published var radarAwayFor: Int?
     @Published var leaveStatus = ""
-    @Published var browserPauseResult: [String] = []
-    @Published var pauseByKey = B("pauseByKey", true)                 { didSet { ud.set(pauseByKey, forKey: "pauseByKey") } }
-    @Published var muteIfStillPlaying = B("muteIfStillPlaying", true) { didSet { ud.set(muteIfStillPlaying, forKey: "muteIfStillPlaying") } }
-    @Published var muteAppsStillPlaying = B("muteAppsStillPlaying", true) { didSet { ud.set(muteAppsStillPlaying, forKey: "muteAppsStillPlaying") } }
-    @Published var restoreOnUnlock = B("restoreOnUnlock", true)       { didSet { ud.set(restoreOnUnlock, forKey: "restoreOnUnlock") } }
-    private var pendingRestore = false
-
-    /// Pause every player (Now Playing, scriptable apps, browser tabs, anything still making sound).
-    func pauseEverything(test: Bool = false, then: (() -> Void)? = nil) {
-        browserPauseResult = ["正在暂停…"]
-        Pauser.pauseAll { [weak self] report, still in
-            guard let self else { return }
-            self.browserPauseResult = report.isEmpty ? ["没有发现正在播放的内容"] : report
-            if still && !test {
-                let s = Pauser.stillSounding()
-                if self.muteAppsStillPlaying && AppMuter.mute(s.objs) {
-                    self.browserPauseResult.append("已单独静音：\(s.names.joined(separator: "、"))")
-                    log("pauseAll: still sound -> app-muted \(s.names)")
-                } else if self.muteIfStillPlaying && !SystemControl.isMuted {
-                    SystemControl.setMuted(true); self.mutedByUs = true
-                    self.browserPauseResult.append("已静音兜底")
-                    log("pauseAll: still sound -> muted")
-                }
-            }
-            then?()
-        }
-    }
-
     // settings (persisted)
     @Published var leaveEnabled = B("leaveEnabled", true)             { didSet { ud.set(leaveEnabled, forKey: "leaveEnabled"); resetLeave() } }
-    @Published var pauseMediaOnLeave = B("pauseMediaOnLeave", true)   { didSet { ud.set(pauseMediaOnLeave, forKey: "pauseMediaOnLeave") } }
-    @Published var muteOnLeave = B("muteOnLeave", false)              { didSet { ud.set(muteOnLeave, forKey: "muteOnLeave") } }
     @Published var autoLock = B("autoLock", true)                     { didSet { ud.set(autoLock, forKey: "autoLock") } }
-    @Published var unmuteOnReturn = B("unmuteOnReturn", true)         { didSet { ud.set(unmuteOnReturn, forKey: "unmuteOnReturn") } }
     @Published var wakeOnReturn = B("wakeOnReturn", false)            { didSet { ud.set(wakeOnReturn, forKey: "wakeOnReturn") } }
     @Published var lockThreshold = I("lockThreshold", -82)            { didSet { ud.set(lockThreshold, forKey: "lockThreshold") } }
     @Published var awayDelay = I("awayDelay", 8)                      { didSet { ud.set(awayDelay, forKey: "awayDelay") } }
@@ -140,12 +109,12 @@ final class AppModel: ObservableObject {
     let radar = MiRadar()
     private var lastOccupied: Bool?
     var radarFresh: Bool { radarConfig != nil && radarReading.map { $0.occupied != nil && Date().timeIntervalSince($0.at) < 10 } == true }
-    private var phoneLinked = false, everLinked = false, awaySince: Date?, mutedByUs = false
+    private var phoneLinked = false, everLinked = false, awaySince: Date?
     var leftHandled = false
     private var rssiSamples = 0
     private var lowBatteryWarned = false
 
-    var anyLeaveAction: Bool { leaveEnabled && (pauseMediaOnLeave || muteOnLeave || autoLock || sleepDisplayOnLeave) }
+    var anyLeaveAction: Bool { leaveEnabled && (autoLock || sleepDisplayOnLeave) }
 
     private var historyURL: URL {
         let d = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/PhoneNotify")
@@ -179,14 +148,6 @@ final class AppModel: ObservableObject {
         radar.onError = { [weak self] e in if self?.radarStatus != e { log("radar error: \(e)") }; self?.radarStatus = e }
         radar.config = radarConfig
         radar.start()
-        AppMuter.requestPermission()
-        SystemControl.requestBrowserAutomation()
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { n in
-            if let id = (n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier,
-               SystemControl.chromiumBrowsers.contains(id) || id == "com.apple.Safari" {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { SystemControl.requestBrowserAutomation() }
-            }
-        }
         claude.onEvent = { [weak self] st, j in self?.claudeEvent(st, j) }
         claude.start()
     }
@@ -457,7 +418,6 @@ final class AppModel: ObservableObject {
     var radarActive: Bool { radarEnabled && radarFresh }
 
     func evaluateAway() {
-        restoreSoundIfUnlocked()
         guard anyLeaveAction else { if leaveStatus != "" || leftHandled { resetLeave() }; return }
         let now = Date()
         // iPhone signal
@@ -506,12 +466,10 @@ final class AppModel: ObservableObject {
             guard on, !doneActions.contains(id) else { return }
             if t >= delay { doneActions.insert(id); log("leave action \(id) at +\(t)s"); f() } else { pending.append(delay - t) }
         }
-        run("mute", muteOnLeave, 0) { if !SystemControl.isMuted { SystemControl.setMuted(true); mutedByUs = true } }
-        if !doneActions.contains("pause") {
-            // pause first (it may need to focus apps and press keys), then lock / sleep the display
-            doneActions.formUnion(["pause", "lock", "sleep"])
-            log("leave actions: pause=\(pauseMediaOnLeave) lock=\(autoLock) sleep=\(sleepDisplayOnLeave)")
-            if pauseMediaOnLeave { pauseEverything(then: { [weak self] in self?.lockAndSleep() }) } else { lockAndSleep() }
+        if !doneActions.contains("lock") {
+            doneActions.formUnion(["lock", "sleep"])
+            log("leave actions: lock=\(autoLock) sleep=\(sleepDisplayOnLeave)")
+            lockAndSleep()
         }
         awayCountdown = pending.min()
         leaveStatus = pending.isEmpty ? "已离开 \(t) 秒" : "已离开 \(t) 秒，\(pending.min()!) 秒后执行下一个动作"
@@ -519,9 +477,8 @@ final class AppModel: ObservableObject {
 
     func performLeave(test: Bool = false) {
         log("leave (test=\(test) linked=\(phoneLinked) rssi=\(Int(rssi)) radar=\(radarStatus))")
-        if muteOnLeave && !SystemControl.isMuted { SystemControl.setMuted(true); mutedByUs = true }
         lastLeave = Date()
-        if pauseMediaOnLeave { pauseEverything(then: { [weak self] in self?.lockAndSleep(force: true) }) } else { lockAndSleep(force: true) }
+        lockAndSleep(force: true)
     }
 
     func lockAndSleep(force: Bool = false) {
@@ -535,21 +492,6 @@ final class AppModel: ObservableObject {
         lastReturn = Date()
         resetLeave()
         if wakeOnReturn { SystemControl.wakeDisplay() }
-        pendingRestore = true
-        restoreSoundIfUnlocked()
-    }
-
-    /// Give the sound back only once you are really using the Mac again (screen awake and unlocked),
-    /// so headphones stay quiet while you sit down before unlocking.
-    func restoreSoundIfUnlocked() {
-        guard pendingRestore else { return }
-        if restoreOnUnlock && (SystemControl.isScreenLocked || SystemControl.isDisplayAsleep) { return }
-        pendingRestore = false
-        log("restore sound (appMuted=\(AppMuter.isActive) mutedByUs=\(mutedByUs))")
-        AppMuter.unmuteAll()
-        if mutedByUs && unmuteOnReturn { SystemControl.setMuted(false) }
-        mutedByUs = false
-        SystemControl.pauseBrowsers(js: SystemControl.releaseJS) { _ in }
     }
 
     // sensor-side settings (written to the radar through the gateway)
