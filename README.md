@@ -51,16 +51,17 @@ git clone https://github.com/NorwayXZ/PhoneNotify && cd PhoneNotify && ./flash-f
 
 **3. 与 iPhone 配对**（每块新板子做一次）
 
-iOS 的蓝牙设置里看不到这类自制设备，需要用配套的小 App 发起配对（需要 Xcode + 免费 Apple ID）：
+板子在 iPhone 看来是一个「蓝牙媒体遥控器」，直接在系统设置里配对，不需要装任何 App：
 
-```bash
-DEVELOPMENT_TEAM=你的TeamID ./iOS/build.sh
-```
+iPhone「设置 → 蓝牙」→「其他设备」里点 **PhoneNotify** → 「配对」→ 通知共享点「允许」。
 
-iPhone 上信任开发者 → 打开「Mac通知」→ 弹出配对点「配对」、通知共享点「允许」。
-配对信息保存在板子和 iPhone 里，之后断电重插会自动重连，这个 App 可以删掉。
+之后由 iOS 系统自己保持连接（和蓝牙耳机一样），板子断电重插、走开再回来都会自动连回。
+它只模拟播放/音量键，不是键盘，所以不影响 iPhone 的屏幕键盘。
 
 > 同一块板子换到另一台 Mac 上直接插就能用，不用重新配对。
+> 想重新配对：iPhone 蓝牙里对 PhoneNotify 点「忽略此设备」，再点它配对一次。
+>
+> 旧固件（板子名为 MacNotify）需要 `iOS/` 里的小 App 发起配对，刷新固件后就不用了。
 
 ## 使用
 
@@ -88,7 +89,7 @@ iPhone 上信任开发者 → 打开「Mac通知」→ 弹出配对点「配对�
 ```
 Sources/          Mac 程序（Swift / SwiftUI，单文件编译，无需 Xcode 工程）
 esp32/            板子固件（PlatformIO + Arduino + NimBLE）
-iOS/              配对用的 iPhone 小 App（xcodegen）
+iOS/              旧固件用的 iPhone 配对小 App（新固件已不需要）
 build.sh          编译 Mac 程序（通用二进制）并安装到 /Applications
 release.sh        编译全部并发布 GitHub Release
 install.sh        新电脑一行安装
