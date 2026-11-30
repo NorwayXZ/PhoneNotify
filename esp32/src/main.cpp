@@ -109,9 +109,13 @@ static void onAmsEU(NimBLERemoteCharacteristic*, uint8_t* d, size_t n, bool) {
 }
 
 class ServerCB : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer*, NimBLEConnInfo& ci) override {
+  void onConnect(NimBLEServer* s, NimBLEConnInfo& ci) override {
     connHandle = ci.getConnHandle(); pushOut("{\"t\":\"s\",\"s\":\"connected\"}");
     retrySecAt = millis() + 20000;
+    // iOS opens links with a 720 ms supervision timeout, so a sub-second radio hiccup during service
+    // discovery killed most reconnects (reason 0x208). Ask for 15-45 ms interval and a 5 s timeout
+    // (inside Apple's accessory limits: min>=15ms, min+15<=max, 2s<=timeout<=6s, max*3<timeout).
+    s->updateConnParams(ci.getConnHandle(), 12, 36, 0, 500);
   }
   void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int reason) override {
     connHandle = BLE_HS_CONN_HANDLE_NONE; ancsReady = false; cp = nullptr; amsRc = nullptr; cli = nullptr; needSetup = false;
@@ -182,10 +186,12 @@ static const char* appLabel(const std::string& b) {
 }
 static String urlJsonEsc(const String& s) { return jesc(std::string(s.c_str())); }
 
+static volatile uint32_t fwdBusyAt = 0;     // last time the forwarder needed Wi-Fi
 static void fwdTask(void*) {
   for (;;) {
     char* p;
     if (xQueueReceive(fwdQueue, &p, portMAX_DELAY) != pdTRUE) continue;
+    fwdBusyAt = millis();
     String text(p); free(p);
     if (tgToken.isEmpty() || tgChat.isEmpty()) { pushOut("{\"t\":\"fwd\",\"ok\":false,\"err\":\"no_telegram\"}"); continue; }
     if (WiFi.status() != WL_CONNECTED) {
@@ -201,6 +207,7 @@ static void fwdTask(void*) {
     http.addHeader("Content-Type", "application/json");
     int code = http.POST("{\"chat_id\":\"" + tgChat + "\",\"text\":\"" + urlJsonEsc(text) + "\"}");
     http.end();
+    fwdBusyAt = millis();
     pushOut(String("{\"t\":\"fwd\",\"ok\":") + (code == 200 ? "true" : "false") + ",\"http\":" + code + "}");
   }
 }
@@ -318,17 +325,33 @@ static void pollButton() {
 }
 
 // ---------- Wi-Fi ----------
+// Wi-Fi and Bluetooth share one radio on the ESP32. Wi-Fi is only needed for Telegram forwarding while
+// the Mac app is silent, so keep it off while the Mac is alive: Bluetooth then has the radio to itself.
+static bool wifiOn = false;
 static void wifiStart() {
   if (wifiSsid.isEmpty()) return;
   WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(true);
   WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+  wifiOn = true;
+}
+static void wifiStop() {
+  WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
+  wifiOn = false;
+}
+static void wifiPolicy() {
+  bool fwdRecent = fwdBusyAt && millis() - fwdBusyAt < 15000;
+  bool want = !wifiSsid.isEmpty() && (!macAlive() || fwdRecent || uxQueueMessagesWaiting(fwdQueue));
+  if (want && !wifiOn && WiFi.getMode() == WIFI_OFF) wifiStart();
+  else if (want && !wifiOn) wifiOn = true;               // the forwarder already brought it up
+  else if (!want && (wifiOn || WiFi.getMode() != WIFI_OFF)) wifiStop();
 }
 static void reportWifi() {
   static int lastSt = -1;
-  int st = wifiSsid.isEmpty() ? -2 : (int)WiFi.status();
+  int st = wifiSsid.isEmpty() ? -2 : (!wifiOn && WiFi.getMode() == WIFI_OFF) ? -3 : (int)WiFi.status();
   if (st == lastSt) return;
   lastSt = st;
   if (st == -2) Serial.println("{\"t\":\"wifi\",\"s\":\"unset\"}");
+  else if (st == -3) Serial.println("{\"t\":\"wifi\",\"s\":\"standby\"}");
   else if (st == WL_CONNECTED) Serial.printf("{\"t\":\"wifi\",\"s\":\"connected\",\"ip\":\"%s\",\"rssi\":%d}\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
   else Serial.printf("{\"t\":\"wifi\",\"s\":\"connecting\",\"code\":%d}\n", st);
 }
@@ -480,7 +503,7 @@ void loop() {
     if (connHandle == BLE_HS_CONN_HANDLE_NONE && !adv->isAdvertising()) { adv->start(); status("adv_restarted"); }
   }
   static uint32_t lastWifiChk = 0;
-  if (millis() - lastWifiChk > 2000) { lastWifiChk = millis(); reportWifi(); }
+  if (millis() - lastWifiChk > 2000) { lastWifiChk = millis(); wifiPolicy(); reportWifi(); }
   updateLed();
   delay(5);
 }
