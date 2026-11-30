@@ -11,12 +11,14 @@
 //   R <uid>            drop from unread     K <mods> <key>  key combo (mods: 1 ctrl 2 shift 4 alt 8 cmd)
 //   CC <usage>         consumer key (hex)   HB              heartbeat from Mac app
 //   W <ssid>\t<pass>   save Wi-Fi           TG <token>\t<chat>  save Telegram
-//   MUTE a,b,c         bundle ids not to forward              TGTEST  PING  UNPAIR
+//   MUTE a,b,c         bundle ids not to forward              TGTEST  PING  UNPAIR  NEWID  REBOOT
+//   PC <usage>         media key (hex) to the iPhone over the BLE "remote" identity
 #include <Arduino.h>
 #include <NimBLEDevice.h>
 #include <FS.h>
 #include <USB.h>
 #include <USBHIDKeyboard.h>
+#include <NimBLEHIDDevice.h>
 #include <USBHIDConsumerControl.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -43,6 +45,16 @@ struct NsEvent { uint8_t event, flags, cat; uint32_t uid; };
 struct Unread  { uint32_t uid; uint8_t kind; };
 
 static NimBLEServer* server;
+// Bluetooth "media remote" identity: iOS lists HID accessories in Settings → Bluetooth and keeps them
+// connected by itself (reconnects whenever the board is around), so no companion app is needed. Only a
+// consumer-control report (play/volume keys) — no keyboard usage, so iOS keeps its on-screen keyboard.
+static const uint8_t bleHidMap[] = {
+  0x05,0x0C, 0x09,0x01, 0xA1,0x01, 0x85,0x01,
+  0x15,0x00, 0x26,0xFF,0x03, 0x19,0x00, 0x2A,0xFF,0x03, 0x75,0x10, 0x95,0x01, 0x81,0x00,
+  0xC0
+};
+static NimBLEHIDDevice* bleHid = nullptr;
+static NimBLECharacteristic* bleConsIn = nullptr;
 static NimBLEClient* cli = nullptr;
 static NimBLERemoteCharacteristic* cp = nullptr;
 static NimBLERemoteCharacteristic* amsRc = nullptr;
@@ -392,6 +404,13 @@ static void handleLine(String line) {
   }
   if (line == "UNPAIR") { NimBLEDevice::deleteAllBonds(); status("bonds_cleared"); return; }
   if (line == "NEWID") { rotateIdentity = true; return; }
+  if (line.startsWith("PC ") && bleConsIn && connHandle != BLE_HS_CONN_HANDLE_NONE) {   // media key to the iPhone
+    uint16_t u = (uint16_t)strtol(line.c_str() + 3, nullptr, 16);
+    uint8_t r[2] = {(uint8_t)(u & 0xFF), (uint8_t)(u >> 8)};
+    bleConsIn->notify(r, 2, connHandle); delay(30);
+    r[0] = r[1] = 0; bleConsIn->notify(r, 2, connHandle);
+    return;
+  }
   if (line == "REBOOT") { status("rebooting"); Serial.flush(); delay(100); ESP.restart(); }
 }
 static void handleSerial() {
@@ -419,7 +438,7 @@ void setup() {
   fwdQueue = xQueueCreate(16, sizeof(char*));
   xTaskCreatePinnedToCore(fwdTask, "fwd", 12288, nullptr, 1, nullptr, 0);
 
-  NimBLEDevice::init("MacNotify");
+  NimBLEDevice::init("PhoneNotify");
   {
     uint8_t a[6];
     if (prefs.getBytes("addr", a, 6) != 6) { esp_fill_random(a, 6); a[5] |= 0xC0; prefs.putBytes("addr", a, 6); }
@@ -437,14 +456,22 @@ void setup() {
       NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC | NIMBLE_PROPERTY::NOTIFY);
   pc->setValue("ok");
   svc->start();
+  bleHid = new NimBLEHIDDevice(server);
+  bleHid->setManufacturer("PhoneNotify");
+  bleHid->setPnp(0x02, 0x303A, 0x8002, 0x0100);
+  bleHid->setHidInfo(0x00, 0x01);
+  bleHid->setReportMap((uint8_t*)bleHidMap, sizeof(bleHidMap));
+  bleConsIn = bleHid->getInputReport(1);
+  bleHid->setBatteryLevel(100);
 
   NimBLEAdvertisementData ad;
   ad.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
-  ad.setAppearance(0x00C0);
+  ad.setAppearance(0x03C0);                                  // generic HID → shows up in iOS Settings
+  ad.addServiceUUID(NimBLEUUID((uint16_t)0x1812));
   uint8_t sol[18] = {17, 0x15};
   memcpy(sol + 2, ANCS_SVC.getValue(), 16);
   ad.addData(sol, sizeof(sol));
-  NimBLEAdvertisementData sr; sr.setName("MacNotify"); sr.addServiceUUID(svc->getUUID());   // lets the iPhone app find a re-identified board in the background
+  NimBLEAdvertisementData sr; sr.setName("PhoneNotify");   // paired from iOS Settings now; no companion app
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
   adv->setAdvertisementData(ad);
   adv->setScanResponseData(sr);
