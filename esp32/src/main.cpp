@@ -468,10 +468,10 @@ void setup() {
   ad.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
   ad.setAppearance(0x03C0);                                  // generic HID → shows up in iOS Settings
   ad.addServiceUUID(NimBLEUUID((uint16_t)0x1812));
+  ad.setName("PhoneNotify");                                 // name in the main packet: iOS Settings lists it
   uint8_t sol[18] = {17, 0x15};
   memcpy(sol + 2, ANCS_SVC.getValue(), 16);
-  ad.addData(sol, sizeof(sol));
-  NimBLEAdvertisementData sr; sr.setName("PhoneNotify");   // paired from iOS Settings now; no companion app
+  NimBLEAdvertisementData sr; sr.addData(sol, sizeof(sol));  // ANCS solicitation moved to the scan response
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
   adv->setAdvertisementData(ad);
   adv->setScanResponseData(sr);
