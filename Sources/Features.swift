@@ -98,6 +98,8 @@ func parseShortcut(_ s: String) -> (Int, Int)? {
 /// Hooks POST to /claude/<working|waiting|done|end> with the hook JSON as body.
 final class ClaudeServer {
     var onEvent: ((String, [String: Any]) -> Void)?
+    /// Extra routes (iPhone control). Return true if the request is handled; call respond once, any time.
+    var route: ((_ method: String, _ path: String, _ body: Data, _ respond: @escaping (Int, Data) -> Void) -> Bool)?
     private var listener: NWListener?
 
     func start() {
@@ -122,7 +124,16 @@ final class ClaudeServer {
                         .flatMap { Int($0.split(separator: ":")[1].trimmingCharacters(in: .whitespaces)) } ?? 0
                     let body = Data(req[hdrEnd.upperBound...].utf8)
                     if body.count >= len || done || err != nil {
-                        let path = head.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+                        let parts = head.split(separator: " ")
+                        let method = parts.first.map(String.init) ?? "GET"
+                        let path = parts.dropFirst().first.map(String.init) ?? "/"
+                        func respond(_ code: Int, _ data: Data) {
+                            let status = code == 200 ? "OK" : code == 404 ? "Not Found" : "Error"
+                            var out = "HTTP/1.1 \(code) \(status)\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n".data(using: .utf8)!
+                            out.append(data)
+                            c.send(content: out, completion: .contentProcessed { _ in c.cancel() })
+                        }
+                        if let route = self?.route, route(method, path, body, respond) { return }   // answered (maybe later)
                         let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
                         if path.hasPrefix("/claude/") { self?.onEvent?(String(path.dropFirst(8)), json) }
                         c.send(content: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".data(using: .utf8),

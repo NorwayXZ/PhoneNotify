@@ -105,6 +105,7 @@ final class AppModel: ObservableObject {
     @Published var lastForward = ""
 
     let bridge = SerialBridge()
+    let phones = PhoneHub()
     let claude = ClaudeServer()
     let radar = MiRadar()
     private var lastOccupied: Bool?
@@ -149,7 +150,9 @@ final class AppModel: ObservableObject {
         radar.config = radarConfig
         radar.start()
         claude.onEvent = { [weak self] st, j in self?.claudeEvent(st, j) }
+        claude.route = { [weak self] method, path, body, respond in self?.phones.http(method, path, body, respond) ?? false }
         claude.start()
+        phones.start()
     }
 
     // MARK: commands
@@ -167,6 +170,12 @@ final class AppModel: ObservableObject {
               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let t = j["t"] as? String else { return }
         func num(_ k: String) -> NSNumber? { j[k] as? NSNumber }
         func str(_ k: String) -> String { j[k] as? String ?? "" }
+        let serial = bridge.port.flatMap { UsbPorts.port($0)?.serial } ?? ""
+        if t == "hello" && str("role") == "remote" {
+            // an iPhone-remote board, not ours: hand it to PhoneHub and look for the real one
+            BoardRoles.markRemote(serial); bridge.closePort(); return
+        }
+        if t == "s" { BoardRoles.markMain(serial) }
         switch t {
         case "n":
             let uid = num("uid")?.uint32Value ?? 0, cat = num("cat")?.intValue ?? 0

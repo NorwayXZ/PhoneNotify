@@ -1,0 +1,39 @@
+#!/bin/zsh
+# Control iPhones through PhoneNotify (it must be running). Every action shows up live in
+# PhoneNotify → iPhone 控制, with the phone's number.
+#
+#   tools/iphone list                                   boards and numbered phones
+#   tools/iphone <no> [-l "label"] <cmd> [<cmd> …]      run commands on phone <no>, in order
+#   tools/iphone <no> park | unpark                     pause / resume the Bluetooth keyboard
+#   tools/iphone <no> forget                            remove the phone (and its pairing)
+#   tools/iphone <no> open <App name>                   shortcut: Home → search → type → Enter
+#
+# Commands: TYPE <text> · KEY <mod hex> <code hex> · ENTER TAB ESC BKSP · MOVE <dx> <dy>
+#           CLICK DOWN UP · SCROLL <n> · CORNER · CONS <hex> (223 Home) · WAIT <ms>
+set -e
+API=http://127.0.0.1:47800/phones
+[[ $# -eq 0 || "$1" == "-h" ]] && { sed -n 2,11p "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+
+if [[ "$1" == "list" ]]; then
+  curl -sf "$API" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+for b in d["boards"]:
+    print("遥控板 #%s  %s  在线 %s/%s" % (b["no"], b["serial"], b["phones_online"], b["max"]))
+for p in d["phones"]:
+    st = "在线" if p["online"] else ("键盘已暂停" if p["parked"] else "离线")
+    print("  手机 %-3s %-18s %s  板 #%s" % (p["no"], p["title"], st, p.get("board", "?")))
+if not d["phones"]: print("  （还没有手机配对）")'
+  exit
+fi
+
+NO="$1"; shift
+case "$1" in
+  park|unpark|forget) curl -sf -X POST "$API/$NO/$1"; echo; exit ;;
+  open) shift; APPNAME="$*"
+        set -- -l "打开 $APPNAME" "CONS 223" "WAIT 600" "KEY 08 2C" "WAIT 700" "KEY 08 04" "BKSP" "TYPE $APPNAME" "WAIT 900" "ENTER" ;;
+esac
+LABEL=""
+[[ "$1" == "-l" ]] && { LABEL="$2"; shift 2; }
+BODY=$(python3 -c 'import json,sys; print(json.dumps({"label":sys.argv[1],"cmds":sys.argv[2:]}))' "$LABEL" "$@")
+curl -s -X POST -H 'Content-Type: application/json' --data-binary "$BODY" "$API/$NO/run"; echo

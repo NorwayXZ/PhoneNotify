@@ -1,12 +1,13 @@
 import SwiftUI
 
 enum Pane: String, CaseIterable, Identifiable {
-    case overview = "概览", history = "通知记录", rules = "规则与播报", leave = "离开与返回", desk = "在座记录",
+    case overview = "概览", phones = "iPhone 控制", history = "通知记录", rules = "规则与播报", leave = "离开与返回", desk = "在座记录",
          buttons = "按键与快捷键", claude = "Claude Code", forward = "离线转发", device = "设备与设置"
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .overview: return "square.grid.2x2.fill"
+        case .phones: return "iphone.gen3"
         case .history: return "tray.full.fill"
         case .leave: return "figure.walk.departure"
         case .desk: return "chart.bar.xaxis"
@@ -34,6 +35,7 @@ struct DashboardView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     switch pane ?? .overview {
                     case .overview: OverviewPane()
+                    case .phones: PhonesPane()
                     case .history: HistoryPane()
                     case .leave: LeavePane()
                     case .desk: DeskPane()

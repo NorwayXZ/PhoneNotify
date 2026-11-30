@@ -9,6 +9,7 @@ final class SerialBridge {
     var port: String?
     var onLine: ((String) -> Void)?
     var onState: ((String) -> Void)?
+    var onClose: (() -> Void)?
     let q = DispatchQueue(label: "serial")
 
     func start() {
@@ -16,15 +17,21 @@ final class SerialBridge {
         ensureOpen()
     }
 
+    /// Remote boards pass their own fixed port here; the main bridge leaves it nil and uses findPort().
+    var picker: (() -> String?)?
+    var pingOnOpen = true
+
+    /// Main PhoneNotify board: the one whose USB serial we learned before, else the first free port
+    /// that is not an iPhone-remote board (those are listed in BoardRoles and held by PhoneHub).
     func findPort() -> String? {
-        let ports = (try? FileManager.default.contentsOfDirectory(atPath: "/dev")) ?? []
-        return ports.filter { $0.hasPrefix("cu.usbmodem") || $0.hasPrefix("cu.wchusbserial") || $0.hasPrefix("cu.usbserial") }
-            .sorted().first.map { "/dev/" + $0 }
+        let ports = UsbPorts.list().filter { !BoardRoles.heldByHub.contains($0.path) && !BoardRoles.isRemote($0.serial) }
+        if let main = BoardRoles.mainSerial, let p = ports.first(where: { $0.serial == main }) { return p.path }
+        return ports.first?.path
     }
 
     func ensureOpen() {
         guard fd < 0 else { return }
-        guard let p = findPort() else { onState?("未检测到 ESP32（请插上 USB）"); return }
+        guard let p = picker?() ?? (picker == nil ? findPort() : nil) else { onState?("未检测到 ESP32（请插上 USB）"); return }
         let f = open(p, O_RDWR | O_NOCTTY | O_NONBLOCK)
         guard f >= 0 else { onState?("无法打开 \(p)"); return }
         var t = termios(); tcgetattr(f, &t); cfmakeraw(&t)
@@ -33,7 +40,7 @@ final class SerialBridge {
         tcsetattr(f, TCSANOW, &t)
         // Native USB (TinyUSB CDC) only sends data while DTR is asserted; the CH343 COM port must have
         // DTR/RTS released or its auto-reset circuit holds the chip in reset / BOOT.
-        if SerialBridge.nativeUSBPresent() {
+        if (UsbPorts.port(p)?.vendorID ?? 0) == UsbPorts.espressifVID {
             var dtr: Int32 = TIOCM_DTR; _ = ioctl(f, TIOCMBIS, &dtr)
             var rts: Int32 = TIOCM_RTS; _ = ioctl(f, TIOCMBIC, &rts)
         } else {
@@ -46,17 +53,7 @@ final class SerialBridge {
         src.setEventHandler { [weak self] in self?.readAvailable() }
         src.setCancelHandler { close(f) }
         source = src; src.resume()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.send("PING") }
-    }
-
-    /// Espressif VID 0x303A on the USB bus → board is on its native USB port.
-    static func nativeUSBPresent() -> Bool {
-        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/sbin/ioreg"); p.arguments = ["-p", "IOUSB", "-l", "-w0"]
-        let pipe = Pipe(); p.standardOutput = pipe
-        guard (try? p.run()) != nil else { return false }
-        let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        p.waitUntilExit()
-        return out.contains("\"idVendor\" = 12346")
+        if pingOnOpen { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.send("PING") } }
     }
 
     func readAvailable() {
@@ -77,7 +74,8 @@ final class SerialBridge {
 
     func closePort() {
         guard fd >= 0 else { return }
-        log("serial closed"); source?.cancel(); source = nil; fd = -1; buffer.removeAll()
+        log("serial closed \(port ?? "")"); source?.cancel(); source = nil; fd = -1; buffer.removeAll()
+        onClose?()
         onState?("ESP32 已断开，等待重新插入…")
     }
 
@@ -88,3 +86,31 @@ final class SerialBridge {
     }
 }
 
+
+// MARK: - Which board is which
+/// Boards are told apart by their USB serial number, so swapping USB sockets never mixes them up.
+enum BoardRoles {
+    private static let ud = UserDefaults.standard
+    /// USB serial of the main PhoneNotify board (learned when it first reports a status line).
+    static var mainSerial: String? {
+        get { ud.string(forKey: "mainBoardSerial") }
+        set { ud.set(newValue, forKey: "mainBoardSerial") }
+    }
+    /// USB serials of iPhone-remote boards (they answer HELLO with role "remote").
+    static var remoteSerials: [String] {
+        get { ud.stringArray(forKey: "remoteBoardSerials") ?? [] }
+        set { ud.set(newValue, forKey: "remoteBoardSerials") }
+    }
+    static func isRemote(_ serial: String) -> Bool { !serial.isEmpty && remoteSerials.contains(serial) }
+    static func markRemote(_ serial: String) {
+        guard !serial.isEmpty, !remoteSerials.contains(serial) else { return }
+        remoteSerials.append(serial); log("board \(serial) is an iPhone remote")
+        if mainSerial == serial { mainSerial = nil }
+    }
+    static func markMain(_ serial: String) {
+        guard !serial.isEmpty, mainSerial != serial, !isRemote(serial) else { return }
+        mainSerial = serial; log("main board serial \(serial)")
+    }
+    /// Ports currently open by PhoneHub (remote boards and ports being probed).
+    static var heldByHub = Set<String>()
+}

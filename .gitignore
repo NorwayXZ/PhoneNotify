@@ -9,3 +9,4 @@ iOS/build/
 iOS/*.xcodeproj/
 iOS/Sources/Info.plist
 *.log
+remote/build/
