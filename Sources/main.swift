@@ -43,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let i = NSMenuItem(title: t, action: sel, keyEquivalent: key); i.target = self; i.tag = tag; menu.addItem(i)
         }
         info(m.link == .connected ? "● 已连接 iPhone" : "○ \(m.statusText)")
+        if m.link == .waiting { act("重新呼叫 iPhone", #selector(kickBoard)) }
         if let b = m.battery { info("iPhone 电量 \(b)%") }
         if m.radarConfig != nil { info("座位：\(m.radarStatus)\(m.radarReading?.distance.map { String(format: " · %.2f 米", $0) } ?? "")") }
         if !m.phones.records.isEmpty { info("iPhone 控制：\(m.phones.online.count) 台在线 / 共 \(m.phones.records.count) 台") }
@@ -58,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let q = NSMenuItem(title: "退出", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q"); q.target = NSApp; menu.addItem(q)
     }
     @objc func media(_ s: NSMenuItem) { m.media(s.tag) }
+    @objc func kickBoard() { m.kickReconnect("menu", force: true) }
     @objc func toggleLock() { m.leaveEnabled.toggle() }
     @objc func openDashboard() { showDashboard() }
 

@@ -140,7 +140,12 @@ final class AppModel: ObservableObject {
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.bridge.send("HB") }
         radar.onReading = { [weak self] r in
             guard let self else { return }
-            if r.occupied != self.lastOccupied { log("radar occupied=\(r.occupied.map { "\($0)" } ?? "?") dist=\(r.distance ?? -1)"); self.lastOccupied = r.occupied }
+            if r.occupied != self.lastOccupied {
+                log("radar occupied=\(r.occupied.map { "\($0)" } ?? "?") dist=\(r.distance ?? -1)")
+                let becameOccupied = r.occupied == true && self.lastOccupied != true
+                self.lastOccupied = r.occupied
+                if becameOccupied { self.kickReconnect("radar") }
+            }
             self.radarReading = r
             PresenceLog.shared.update(occupied: r.occupied, noOneDelay: (r.noOneSeconds ?? 2) + MiRadar.sensorLag)
             self.syncRadarDelay()
@@ -149,6 +154,16 @@ final class AppModel: ObservableObject {
         radar.onError = { [weak self] e in if self?.radarStatus != e { log("radar error: \(e)") }; self?.radarStatus = e }
         radar.config = radarConfig
         radar.start()
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self?.kickReconnect("mac wake") }
+        }
+        ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self?.kickReconnect("screen wake") }
+        }
+        DistributedNotificationCenter.default().addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.kickReconnect("unlock")
+        }
         claude.onEvent = { [weak self] st, j in self?.claudeEvent(st, j) }
         claude.route = { [weak self] method, path, body, respond in self?.phones.http(method, path, body, respond) ?? false }
         claude.start()
@@ -159,6 +174,13 @@ final class AppModel: ObservableObject {
     func media(_ cmd: Int) { bridge.send("M \(cmd)") }        // 2 toggle, 3 next, 4 prev, 5 vol+, 6 vol-
     func ledTest(_ r: Int, _ g: Int, _ b: Int) { bridge.send("L \(r) \(g) \(b)") }
     func unpair() { bridge.send("UNPAIR") }
+    private var lastAdvKick = Date.distantPast
+    func kickReconnect(_ why: String, force: Bool = false) {
+        guard bridge.fd >= 0, !phoneLinked, force || Date().timeIntervalSince(lastAdvKick) > 5 else { return }
+        lastAdvKick = Date()
+        log("kick board advertising (\(why))")
+        bridge.send("ADV")
+    }
     func clearHistory() { history.removeAll(); saveHistory() }
     func copy(_ s: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(s, forType: .string) }
     private func saveHistory() { if let d = try? JSONEncoder().encode(history) { try? d.write(to: historyURL) } }
@@ -265,7 +287,7 @@ final class AppModel: ObservableObject {
             }
         case "wifi":
             let s = str("s")
-            wifiStatus = s == "connected" ? "已连接（\(str("ip"))）" : s == "unset" ? "未配置" : "连接中…"
+            wifiStatus = s == "connected" ? "已连接（\(str("ip"))）" : s == "unset" ? "未配置" : s == "standby" ? "待机（Mac 在线，天线留给蓝牙）" : "连接中…"
         case "fwd":
             let ok = (j["ok"] as? Bool) ?? false
             lastForward = (ok ? "✅ 转发成功 " : "❌ 转发失败 \(str("err")) \(num("http")?.intValue ?? 0) ") + Date().formatted(date: .omitted, time: .shortened)
@@ -275,17 +297,23 @@ final class AppModel: ObservableObject {
             if !str("wifi").isEmpty { wifiSSID = str("wifi") }
         case "s":
             let s = str("s")
-            log("esp: \(s)" + ((j["reason"] as? NSNumber).map { " reason=0x" + String($0.intValue, radix: 16) } ?? ""))
+            let reason = (j["reason"] as? NSNumber).map { " reason=0x" + String($0.intValue, radix: 16) } ?? ""
+            let cd = (j["cooldown"] as? NSNumber).map { " cooldown=\($0.intValue)s" } ?? ""
+            log("esp: \(s)\(reason)\(cd)")
             switch s {
             case "ancs_ready":
                 let fresh = !phoneLinked
                 link = .connected; statusText = "已连接 iPhone，实时接收中"
                 phoneLinked = true; everLinked = true
                 if fresh { rssi = -60; syncBoard() }
-            case "advertising", "disconnected":
+            case "advertising", "disconnected", "adv_fast", "adv_gentle":
                 if s == "advertising" && !phoneLinked { everLinked = false }   // board rebooted
-                link = .waiting; statusText = "等待 iPhone 连接（iPhone 需在附近）"; phoneLinked = false
-                knownUids.removeAll(); missedTitle.removeAll(); missedAlias.removeAll(); callTitle.removeAll()   // ANCS uids are per connection
+                link = .waiting; statusText = cd.isEmpty ? "等待 iPhone 连接（iPhone 需在附近）" : "信号边缘冷却中，稍后自动重连"; phoneLinked = false
+                if s == "disconnected" || s == "advertising" {
+                    knownUids.removeAll(); missedTitle.removeAll(); missedAlias.removeAll(); callTitle.removeAll()   // ANCS uids are per connection
+                }
+            case "adv_cooldown":
+                link = .waiting; statusText = "信号边缘冷却中，稍后自动重连"; phoneLinked = false
             case "connected", "encrypted":
                 link = .pairing; statusText = "iPhone 已连接，正在建立通知通道…"
             case "auth_failed", "retry_pairing":
@@ -500,6 +528,7 @@ final class AppModel: ObservableObject {
         log("return (wake=\(wakeOnReturn))")
         lastReturn = Date()
         resetLeave()
+        kickReconnect("return")
         if wakeOnReturn { SystemControl.wakeDisplay() }
     }
 

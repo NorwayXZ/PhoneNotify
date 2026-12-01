@@ -370,10 +370,15 @@ struct DevicePane: View {
                 Text("单击：熄灭未读提醒灯　·　双击：下一首　·　长按：挂断来电 / 播放暂停").font(.caption).foregroundStyle(.secondary)
                 Text("彩灯：微信绿 · 短信蓝 · 其他白（呼吸）· 来电红色快闪 · 等待连接蓝色短闪").font(.caption).foregroundStyle(.secondary)
             }
-            Button(role: .destructive) { confirmUnpair = true } label: { Label("清除板子上的配对信息", systemImage: "link.badge.plus") }
-                .confirmationDialog("清除后，在 iPhone「设置 → 蓝牙」里对 PhoneNotify 点「忽略此设备」，再点它重新配对。", isPresented: $confirmUnpair) {
-                    Button("清除配对", role: .destructive) { m.unpair() }
+            HStack {
+                if m.link == .waiting {
+                    Button { m.kickReconnect("manual", force: true) } label: { Label("重新呼叫 iPhone", systemImage: "antenna.radiowaves.left.and.right") }
                 }
+                Button(role: .destructive) { confirmUnpair = true } label: { Label("清除板子上的配对信息", systemImage: "link.badge.plus") }
+                    .confirmationDialog("清除后，在 iPhone「设置 → 蓝牙」里对 PhoneNotify 点「忽略此设备」，再点它重新配对。", isPresented: $confirmUnpair) {
+                        Button("清除配对", role: .destructive) { m.unpair() }
+                    }
+            }
         }
         Card(title: "程序", icon: "macwindow") {
             Toggle("开机自动启动（后台运行，不弹出此窗口）", isOn: $m.launchAtLogin)
