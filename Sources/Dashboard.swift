@@ -372,7 +372,7 @@ struct DevicePane: View {
             }
             HStack {
                 if m.link == .waiting {
-                    Button { m.kickReconnect("manual", force: true) } label: { Label("重新呼叫 iPhone", systemImage: "antenna.radiowaves.left.and.right") }
+                    Button { m.kickReconnect("manual", force: true, seconds: 60) } label: { Label("重新呼叫 iPhone", systemImage: "antenna.radiowaves.left.and.right") }
                 }
                 Button(role: .destructive) { confirmUnpair = true } label: { Label("清除板子上的配对信息", systemImage: "link.badge.plus") }
                     .confirmationDialog("清除后，在 iPhone「设置 → 蓝牙」里对 PhoneNotify 点「忽略此设备」，再点它重新配对。", isPresented: $confirmUnpair) {

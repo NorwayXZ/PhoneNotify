@@ -136,15 +136,16 @@ final class AppModel: ObservableObject {
         }
         bridge.onLine = { [weak self] l in self?.handle(l) }
         bridge.start()
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.evaluateAway() }
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.evaluateAway()
+            self?.evaluatePresenceAdv()
+        }
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.bridge.send("HB") }
         radar.onReading = { [weak self] r in
             guard let self else { return }
             if r.occupied != self.lastOccupied {
                 log("radar occupied=\(r.occupied.map { "\($0)" } ?? "?") dist=\(r.distance ?? -1)")
-                let becameOccupied = r.occupied == true && self.lastOccupied != true
                 self.lastOccupied = r.occupied
-                if becameOccupied { self.kickReconnect("radar") }
             }
             self.radarReading = r
             PresenceLog.shared.update(occupied: r.occupied, noOneDelay: (r.noOneSeconds ?? 2) + MiRadar.sensorLag)
@@ -155,14 +156,11 @@ final class AppModel: ObservableObject {
         radar.config = radarConfig
         radar.start()
         let ws = NSWorkspace.shared.notificationCenter
-        ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self?.kickReconnect("mac wake") }
-        }
         ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self?.kickReconnect("screen wake") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self?.kickReconnect("screen wake", force: false, seconds: 30) }
         }
         DistributedNotificationCenter.default().addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
-            self?.kickReconnect("unlock")
+            self?.kickReconnect("unlock", force: true, seconds: 30)
         }
         claude.onEvent = { [weak self] st, j in self?.claudeEvent(st, j) }
         claude.route = { [weak self] method, path, body, respond in self?.phones.http(method, path, body, respond) ?? false }
@@ -174,12 +172,79 @@ final class AppModel: ObservableObject {
     func media(_ cmd: Int) { bridge.send("M \(cmd)") }        // 2 toggle, 3 next, 4 prev, 5 vol+, 6 vol-
     func ledTest(_ r: Int, _ g: Int, _ b: Int) { bridge.send("L \(r) \(g) \(b)") }
     func unpair() { bridge.send("UNPAIR") }
+    // Radar-driven BLE advertising: stay quiet when nobody is at the desk, wake for a bounded burst when
+    // stably seated (>= 5 s), and retry on a calm schedule while seated if still disconnected.
     private var lastAdvKick = Date.distantPast
-    func kickReconnect(_ why: String, force: Bool = false) {
-        guard bridge.fd >= 0, !phoneLinked, force || Date().timeIntervalSince(lastAdvKick) > 5 else { return }
+    private var stableOccupiedSince: Date?
+    private var stableEmptySince: Date?
+    private var deskStableOccupied = false
+    private var seatedDisconnectedSince: Date?
+    private var boardQuietSent = false
+    private var lastRadarAlive = Date.distantPast
+
+    func kickReconnect(_ why: String, force: Bool = false, seconds: Int = 30) {
+        guard bridge.fd >= 0, !phoneLinked else { return }
+        let minGap: TimeInterval = force ? 5 : 30
+        guard Date().timeIntervalSince(lastAdvKick) >= minGap else { return }
         lastAdvKick = Date()
-        log("kick board advertising (\(why))")
-        bridge.send("ADV")
+        boardQuietSent = false
+        let cmd = force ? "ADV! \(seconds)" : "ADV \(seconds)"
+        log("kick board \(cmd) (\(why))")
+        bridge.send(cmd)
+    }
+
+    func evaluatePresenceAdv() {
+        guard bridge.fd >= 0 else { return }
+        let now = Date()
+        if phoneLinked { seatedDisconnectedSince = nil }
+        guard radarConfig != nil else { return }
+        if let r = radarReading, r.occupied != nil { lastRadarAlive = r.at }
+        // Don't trap the board in QUIET mode if the Mi Home gateway has been unreachable for > 3 minutes.
+        guard now.timeIntervalSince(lastRadarAlive) < 180 else {
+            if boardQuietSent {
+                boardQuietSent = false
+                if !phoneLinked { log("radar offline >3m -> release board quiet"); bridge.send("ADV 0") }
+            }
+            return
+        }
+        guard let occ = radarReading?.occupied else { return }
+        if occ {
+            stableEmptySince = nil
+            if stableOccupiedSince == nil { stableOccupiedSince = now }
+            if now.timeIntervalSince(stableOccupiedSince!) >= 5 {
+                if !deskStableOccupied {
+                    deskStableOccupied = true
+                    boardQuietSent = false
+                    if !phoneLinked {
+                        seatedDisconnectedSince = now
+                        kickReconnect("radar arrived", force: true, seconds: 30)
+                    }
+                } else if !phoneLinked {
+                    if seatedDisconnectedSince == nil { seatedDisconnectedSince = now }
+                    let waited = now.timeIntervalSince(seatedDisconnectedSince!)
+                    // First 10 min seated: retry 15 s every 2 min; after 10 min: every 5 min.
+                    let interval: TimeInterval = waited < 600 ? 120 : 300
+                    if now.timeIntervalSince(lastAdvKick) >= interval {
+                        kickReconnect("radar retry", force: false, seconds: 15)
+                    }
+                    if waited >= 600 && link == .waiting {
+                        statusText = "未自动连上（可在手机蓝牙点一下 PhoneNotify）"
+                    }
+                }
+            }
+        } else {
+            stableOccupiedSince = nil
+            seatedDisconnectedSince = nil
+            if stableEmptySince == nil { stableEmptySince = now }
+            if now.timeIntervalSince(stableEmptySince!) >= 20 {
+                deskStableOccupied = false
+                if !boardQuietSent {
+                    boardQuietSent = true
+                    log("desk empty >=20s -> board QUIET")
+                    bridge.send("QUIET")
+                }
+            }
+        }
     }
     func clearHistory() { history.removeAll(); saveHistory() }
     func copy(_ s: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(s, forType: .string) }
@@ -304,13 +369,22 @@ final class AppModel: ObservableObject {
             case "ancs_ready":
                 let fresh = !phoneLinked
                 link = .connected; statusText = "已连接 iPhone，实时接收中"
-                phoneLinked = true; everLinked = true
+                phoneLinked = true; everLinked = true; seatedDisconnectedSince = nil
                 if fresh { rssi = -60; syncBoard() }
             case "advertising", "disconnected", "adv_fast", "adv_gentle":
-                if s == "advertising" && !phoneLinked { everLinked = false }   // board rebooted
+                if s == "advertising" && !phoneLinked { everLinked = false; boardQuietSent = false; deskStableOccupied = false }   // board rebooted
+                if s == "disconnected" { seatedDisconnectedSince = deskStableOccupied ? Date() : nil; lastAdvKick = Date() }
                 link = .waiting; statusText = cd.isEmpty ? "等待 iPhone 连接（iPhone 需在附近）" : "信号边缘冷却中，稍后自动重连"; phoneLinked = false
                 if s == "disconnected" || s == "advertising" {
                     knownUids.removeAll(); missedTitle.removeAll(); missedAlias.removeAll(); callTitle.removeAll()   // ANCS uids are per connection
+                }
+            case "adv_quiet", "adv_window_done":
+                link = .waiting; phoneLinked = false
+                if deskStableOccupied {
+                    let longWait = seatedDisconnectedSince.map { Date().timeIntervalSince($0) >= 600 } ?? false
+                    statusText = longWait ? "未自动连上（可在手机蓝牙点一下 PhoneNotify）" : "等待下次自动重试（雷达检测到人在）"
+                } else {
+                    statusText = "无人待机（蓝牙已静默，回到桌前自动唤醒）"
                 }
             case "adv_cooldown":
                 link = .waiting; statusText = "信号边缘冷却中，稍后自动重连"; phoneLinked = false
@@ -528,7 +602,6 @@ final class AppModel: ObservableObject {
         log("return (wake=\(wakeOnReturn))")
         lastReturn = Date()
         resetLeave()
-        kickReconnect("return")
         if wakeOnReturn { SystemControl.wakeDisplay() }
     }
 

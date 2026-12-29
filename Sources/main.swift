@@ -59,7 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let q = NSMenuItem(title: "退出", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q"); q.target = NSApp; menu.addItem(q)
     }
     @objc func media(_ s: NSMenuItem) { m.media(s.tag) }
-    @objc func kickBoard() { m.kickReconnect("menu", force: true) }
+    @objc func kickBoard() { m.kickReconnect("menu", force: true, seconds: 60) }
     @objc func toggleLock() { m.leaveEnabled.toggle() }
     @objc func openDashboard() { showDashboard() }
 

@@ -11,7 +11,7 @@
 //   R <uid>            drop from unread     K <mods> <key>  key combo (mods: 1 ctrl 2 shift 4 alt 8 cmd)
 //   CC <usage>         consumer key (hex)   HB              heartbeat from Mac app
 //   W <ssid>\t<pass>   save Wi-Fi           TG <token>\t<chat>  save Telegram
-//   MUTE a,b,c         bundle ids not to forward              TGTEST  PING  ADV  UNPAIR  NEWID  REBOOT
+//   MUTE a,b,c         bundle ids not to forward              TGTEST  PING  ADV[!] [s]  QUIET  UNPAIR  NEWID  REBOOT
 //   PC <usage>         media key (hex) to the iPhone over the BLE "remote" identity
 #include <Arduino.h>
 #include <NimBLEDevice.h>
@@ -71,12 +71,17 @@ static uint32_t retrySecAt = 0;
 // Identity: a random static BLE address kept in NVS. Only rotated explicitly via NEWID (never
 // automatically on weak-signal drops, because iOS Settings pairing relies on a stable identity).
 static bool rotateIdentity = false;
-// Smart advertising state: follows Apple's Accessory Design Guidelines intervals and pauses after
-// consecutive short edge-of-range drops so iOS doesn't put the board into auto-reconnect backoff.
+// Smart advertising state: follows Apple's Accessory Design Guidelines intervals, goes silent when the
+// Mac's mmWave radar says nobody is at the desk (QUIET), wakes for bounded bursts (ADV / ADV! <sec>),
+// and pauses after consecutive short edge-of-range drops so iOS doesn't put the board into backoff.
 static volatile uint32_t connectedAt = 0;
 static volatile int shortDrops = 0;
 static volatile uint32_t advCooldownUntil = 0;
+static volatile bool advQuiet = false;
 static volatile bool advKick = false;
+static volatile bool advSync = false;
+static volatile uint32_t advWindowMs = 0;    // 0 = continuous, >0 = auto-quiet after N ms
+static uint32_t advStopAt = 0;
 static uint8_t advTier = 0;          // 0=stopped, 1=fast(20ms), 2=medium(152.5ms), 3=gentle(318.75ms)
 static uint32_t advPhaseAt = 0;
 
@@ -133,6 +138,8 @@ class ServerCB : public NimBLEServerCallbacks {
     connectedAt = millis();
     advTier = 0;
     advCooldownUntil = 0;
+    advStopAt = 0;
+    advKick = false;
     pushOut("{\"t\":\"s\",\"s\":\"connected\"}");
     retrySecAt = millis() + 20000;
     // iOS opens links with a 720 ms supervision timeout, so a sub-second radio hiccup during service
@@ -144,6 +151,13 @@ class ServerCB : public NimBLEServerCallbacks {
     bool wasShort = !ancsReady || (millis() - connectedAt < 15000);
     connHandle = BLE_HS_CONN_HANDLE_NONE; ancsReady = false; cp = nullptr; amsRc = nullptr; cli = nullptr; needSetup = false;
     advTier = 0;
+    advStopAt = 0;
+    if (advQuiet && NimBLEDevice::getNumBonds() > 0) {
+      // Desk is empty: stay silent instead of chasing the iPhone into another room.
+      if (wasShort) { int n = shortDrops + 1; shortDrops = n; }
+      pushOut(String("{\"t\":\"s\",\"s\":\"disconnected\",\"reason\":") + reason + "}");
+      return;
+    }
     if (wasShort) {
       int n = shortDrops + 1; shortDrops = n;
       // Back off advertising when links die within seconds (phone at edge of range):
@@ -155,11 +169,13 @@ class ServerCB : public NimBLEServerCallbacks {
     } else {
       shortDrops = 0;
       advCooldownUntil = 0;
-      advKick = true;  // clean disconnect after a real session: restart fast 20 ms advertising immediately
+      advWindowMs = 0;
+      advKick = true;  // clean disconnect while desk is occupied (or no radar): fast 20 ms burst
       pushOut(String("{\"t\":\"s\",\"s\":\"disconnected\",\"reason\":") + reason + "}");
     }
   }
   void onAuthenticationComplete(NimBLEConnInfo& ci) override {
+    if (connHandle == BLE_HS_CONN_HANDLE_NONE) connHandle = ci.getConnHandle();
     if (ci.isEncrypted()) { retrySecAt = 0; pushOut("{\"t\":\"s\",\"s\":\"encrypted\"}"); needSetup = true; setupTries = 0; setupAt = millis() + 300; }
     else { pushOut("{\"t\":\"s\",\"s\":\"auth_failed\"}"); retrySecAt = millis() + 20000; }
   }
@@ -422,16 +438,33 @@ static void handleLine(String line) {
   if (line == "PING") {
     status(ancsReady ? "ancs_ready" : (connHandle != BLE_HS_CONN_HANDLE_NONE ? "connected"
            : (NimBLEDevice::getAdvertising()->isAdvertising() ? "advertising"
-           : (advCooldownUntil ? "adv_cooldown" : "not_advertising"))));
+           : (advQuiet ? "adv_quiet" : (advCooldownUntil ? "adv_cooldown" : "not_advertising")))));
     Serial.printf("{\"t\":\"s\",\"s\":\"bonds_%d\"}\n", NimBLEDevice::getNumBonds());
     Serial.printf("{\"t\":\"cfg\",\"wifi\":\"%s\",\"tg\":%s}\n", jesc(wifiSsid.c_str()).c_str(), tgToken.length() ? "true" : "false");
     return;
   }
-  if (line == "ADV") {
-    if (connHandle == BLE_HS_CONN_HANDLE_NONE) { shortDrops = 0; advCooldownUntil = 0; advKick = true; }
+  if (line == "QUIET") {
+    advQuiet = true; advKick = false; advStopAt = 0; advWindowMs = 0; advSync = true;
     return;
   }
-  if (line == "UNPAIR") { NimBLEDevice::deleteAllBonds(); status("bonds_cleared"); return; }
+  if (line == "ADV" || line.startsWith("ADV ") || line == "ADV!" || line.startsWith("ADV! ")) {
+    if (connHandle != BLE_HS_CONN_HANDLE_NONE || server->getConnectedCount() > 0) return;
+    bool force = line.startsWith("ADV!");
+    int sp = line.indexOf(' ');
+    uint32_t sec = sp > 0 ? (uint32_t)constrain(line.substring(sp + 1).toInt(), 0, 300) : 30;
+    if (!force && advCooldownUntil && (int32_t)(millis() - advCooldownUntil) < 0) return;
+    if (force) { shortDrops = 0; advCooldownUntil = 0; }
+    advQuiet = false;
+    advWindowMs = sec * 1000UL;
+    advKick = true;
+    return;
+  }
+  if (line == "UNPAIR") {
+    NimBLEDevice::deleteAllBonds();
+    advQuiet = false; advCooldownUntil = 0; shortDrops = 0; advStopAt = 0; advWindowMs = 0; advKick = true;
+    status("bonds_cleared");
+    return;
+  }
   if (line == "NEWID") { rotateIdentity = true; return; }
   if (line.startsWith("PC ") && bleConsIn && connHandle != BLE_HS_CONN_HANDLE_NONE) {   // media key to the iPhone
     uint16_t u = (uint16_t)strtol(line.c_str() + 3, nullptr, 16);
@@ -469,14 +502,23 @@ static void startAdvTier(uint8_t tier) {
 
 static void manageAdv() {
   uint32_t now = millis();
+  advSync = false;
   if (connHandle != BLE_HS_CONN_HANDLE_NONE && server->getConnectedCount() == 0) {
     connHandle = BLE_HS_CONN_HANDLE_NONE; ancsReady = false; cp = nullptr; amsRc = nullptr; cli = nullptr; needSetup = false;
-    advTier = 0;
+    advTier = 0; advStopAt = 0;
     status("stale_conn_cleared");
   }
-  if (connHandle != BLE_HS_CONN_HANDLE_NONE) return;
-
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+  if (connHandle != BLE_HS_CONN_HANDLE_NONE || server->getConnectedCount() > 0) {
+    if (adv->isAdvertising()) { adv->stop(); advTier = 0; }
+    return;
+  }
+
+  bool bonded = NimBLEDevice::getNumBonds() > 0;
+  if (advQuiet && bonded) {
+    if (adv->isAdvertising()) { adv->stop(); advTier = 0; status("adv_quiet"); }
+    return;
+  }
   if (advCooldownUntil && (int32_t)(now - advCooldownUntil) < 0) {
     if (adv->isAdvertising()) { adv->stop(); advTier = 0; }
     return;
@@ -485,18 +527,27 @@ static void manageAdv() {
     advCooldownUntil = 0;
     uint8_t t = shortDrops >= 2 ? 3 : 1;
     startAdvTier(t);
+    advStopAt = (bonded && advWindowMs) ? (now + advWindowMs) : 0;
     status(t == 3 ? "adv_gentle" : "adv_fast");
     return;
   }
   if (advKick) {
     advKick = false;
     startAdvTier(1);
+    advStopAt = (bonded && advWindowMs) ? (now + advWindowMs) : 0;
     status("adv_fast");
+    return;
+  }
+  if (advStopAt && bonded && (int32_t)(now - advStopAt) >= 0) {
+    advStopAt = 0; advQuiet = true;
+    if (adv->isAdvertising()) { adv->stop(); advTier = 0; }
+    status("adv_window_done");
     return;
   }
   if (!adv->isAdvertising()) {
     uint8_t t = shortDrops >= 2 ? 3 : 1;
     startAdvTier(t);
+    advStopAt = (bonded && advWindowMs) ? (now + advWindowMs) : 0;
     status("adv_restarted");
     return;
   }
@@ -608,7 +659,7 @@ void loop() {
     if (r < 0) Serial.printf("{\"t\":\"r\",\"v\":%d}\n", r);
   }
   static uint32_t lastAdvChk = 0;
-  if (advKick || millis() - lastAdvChk > 1000) {
+  if (advSync || advKick || millis() - lastAdvChk > 1000) {
     lastAdvChk = millis();
     manageAdv();
   }
